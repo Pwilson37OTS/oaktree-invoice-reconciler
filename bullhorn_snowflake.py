@@ -309,16 +309,40 @@ def _load_from_invoices(entity: str, *, apply_period_remap: bool, since: date) -
 
     df = mirror.query(_LINEITEM_SQL, [since.isoformat()])
 
+    # The junction oracle maps an invoice to a single candidate only when the
+    # junction *currently* links exactly one candidate. For a bulk (many-person)
+    # invoice whose charge->invoice links are still replicating (CData lag), that
+    # test misfires: a partially-linked weekly rebill can momentarily show one
+    # linked candidate, and the oracle then collapses EVERY line on it to that one
+    # person -- dropping the rest out of the entity split. (Seen 2026-12-07 on the
+    # CITGO 11/08 rebill inv 112289: 6 of ~80 charges linked, all one CTS person,
+    # so the whole finalized rebill vanished from OTS and the week read $0.)
+    # Guard with a signal that does NOT depend on the lagging junction: an invoice
+    # whose line items resolve (by name) to more than one distinct candidate is
+    # bulk, so resolve its lines per-line by name. Count distinct *resolved*
+    # candidates, not distinct description strings: a nameless flat-fee line (e.g.
+    # a COP line whose description is just the date) resolves to nobody, so a
+    # genuine one-person invoice carrying such a line is still treated as single
+    # and keeps the oracle (which is the only way to attribute that nameless line,
+    # and also guards against description/record name drift on the named line).
+    cands_by_invoice: dict[str, set[str]] = {}
+    for rec in df.itertuples(index=False):
+        cid = _resolve_name(_lineitem_name(_to_str(rec.DESCR)), key_to_id)
+        if cid:
+            cands_by_invoice.setdefault(_to_str(rec.INVOICE_ID), set()).add(cid)
+    bulk_invoices = {inv for inv, cids in cands_by_invoice.items() if len(cids) > 1}
+
     rows: list[BHRow] = []
     for rec in df.itertuples(index=False):
         descr = _to_str(rec.DESCR)
         sdate = _lineitem_date(descr)
         if not sdate:
             continue  # no service date -> cannot form a match key
-        # Precise id from the junction oracle; fall back to name resolution.
-        cand_id = oracle.get(_to_str(rec.INVOICE_ID)) or _resolve_name(
-            _lineitem_name(descr), key_to_id
-        )
+        # Precise id from the junction oracle for genuine single-candidate
+        # invoices; bulk invoices (and oracle misses) fall back to name resolution.
+        invoice_id = _to_str(rec.INVOICE_ID)
+        oracle_id = None if invoice_id in bulk_invoices else oracle.get(invoice_id)
+        cand_id = oracle_id or _resolve_name(_lineitem_name(descr), key_to_id)
         if not cand_id:
             continue  # unresolved (or ambiguous) name on an unlinked invoice
         branch = branch_by_id.get(cand_id, "")
