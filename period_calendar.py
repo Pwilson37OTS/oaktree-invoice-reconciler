@@ -19,6 +19,13 @@ PERIOD_REMAPS: list[tuple[date, date, date]] = [
     (date(2026,  6, 26), date(2026,  6, 28), date(2026,  7,  1)),
     (date(2026,  7, 31), date(2026,  8,  2), date(2026,  7, 31)),
     (date(2026, 10, 28), date(2026, 11,  1), date(2026, 11,  1)),
+    # Nov/Dec (OTS): November's billing weeks run through the week ending Sun
+    # 11/22. The next week (ending Fri 11/27, Sat 11/28, Sun 11/29) belongs to
+    # December, so those service/invoice dates anchor to 12/01: they display
+    # under December and defer out of the November close. Scoped to just the
+    # three week-ending dates so the Tue 11/24 biweekly-billed items (Reyes,
+    # Hinojos) are left to the separate Tuesday payroll accrual, not swept here.
+    (date(2026, 11, 27), date(2026, 11, 29), date(2026, 12,  1)),
 ]
 
 
