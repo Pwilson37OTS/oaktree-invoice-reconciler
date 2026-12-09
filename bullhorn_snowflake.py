@@ -49,15 +49,18 @@ by, in order:
      of 2026-10-30), that candidate_id is used directly. No name guessing, so
      settled invoices (incl. middle-initial / suffix / nickname / name-change
      contractors) resolve exactly.
-  2. NAME resolution from ``RAW.Candidate`` -- only for invoices the junction has
-     not linked yet (the lag tail) and the handful of multi-candidate invoices
-     (whose line items do carry names). The id is matched on two normalized keys
-     per candidate -- full name, and first+last token (middle names, initials and
-     Jr/Sr/III suffixes stripped) -- built from BOTH ``Name`` and ``FirstName`` +
-     ``LastName`` (they can differ, e.g. "Jimmy" vs "James"). Keys mapping to more
-     than one candidate are dropped rather than mis-attributed. (A legal name
-     CHANGE can't be resolved by name, but those invoices are essentially always
-     linked, so the oracle handles them before name resolution is reached.)
+  2. NAME resolution -- for invoices the junction has not linked yet (the lag
+     tail) and for multi-candidate / bulk invoices (which skip the oracle; see
+     _load_from_invoices). The id is matched on two normalized keys per candidate
+     -- full name, and first+last token (middle names, initials and Jr/Sr/III
+     suffixes stripped). Keys are built from ``RAW.Candidate`` (``Name`` and
+     ``FirstName`` + ``LastName``, which can differ, e.g. "Jimmy" vs "James") AND
+     from every name a candidate was ever billed under in
+     ``BillableCharge."Description"`` -- the latter supplies the OLD name for a
+     renamed contractor (marriage / nickname / compound surname), whose older
+     finalized invoice lines still carry it while ``RAW.Candidate`` holds only the
+     current legal name. Keys mapping to more than one candidate are dropped
+     rather than mis-attributed.
 Branch (for entity selection) is taken per candidate from ``BillableCharge`` and
 is unambiguous (no candidate's charges span two branches).
 
