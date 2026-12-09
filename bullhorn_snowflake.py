@@ -190,6 +190,21 @@ JOIN (
 ) bx ON bx.cid = c."ID"
 """
 
+# As-billed names harvested from BillableCharge.Description. RAW.Candidate holds
+# only the CURRENT legal name, so a renamed contractor (e.g. a marriage) can't be
+# resolved by name once their record changes. Charge descriptions carry the name
+# as it was at charge time ("Jamie Skidmore - 2026-09-13") tied to the stable
+# Candidateid, so they supply the historical name -> id mapping. SPLIT_PART on the
+# " - " separator takes the name segment (matches _lineitem_name); DISTINCT keeps
+# this to roughly one row per (candidate, name-ever-used).
+_CHARGE_NAME_SQL = """
+SELECT DISTINCT "Candidateid"                       AS cid,
+       TRIM(SPLIT_PART("Description", ' - ', 1))    AS nm
+FROM BULLHORN_MIRROR."RAW"."BillableCharge"
+WHERE "Candidateid" IS NOT NULL
+  AND "Description" IS NOT NULL
+"""
+
 # Junction oracle: invoice -> candidate_id, ONLY for invoices whose linked charges
 # all belong to one candidate (the overwhelming majority). Bounded to the pull
 # window. Gives a precise id for settled invoices without touching names.
@@ -236,6 +251,14 @@ def _build_maps() -> tuple[dict[str, str], dict[str, str], dict[str, str]]:
     branch_by_id: dict[str, str] = {}
     placement_by_id: dict[str, str] = {}
 
+    def _add(key: str, cid: str) -> None:
+        """Insert key->cid, flagging the key for removal if it already maps to a
+        different candidate. Ambiguous names are dropped, never mis-attributed."""
+        if key in key_to_id and key_to_id[key] != cid:
+            collided.add(key)
+        else:
+            key_to_id[key] = cid
+
     for rec in df.itertuples(index=False):
         cid = _to_str(rec.ID)
         if not cid:
@@ -246,10 +269,20 @@ def _build_maps() -> tuple[dict[str, str], dict[str, str], dict[str, str]]:
         keys = set(_name_keys(_to_str(rec.NAME)))
         keys |= set(_name_keys(f"{_to_str(rec.FN)} {_to_str(rec.LN)}"))
         for k in keys:
-            if k in key_to_id and key_to_id[k] != cid:
-                collided.add(k)
-            else:
-                key_to_id[k] = cid
+            _add(k, cid)
+
+    # Fold in historical / as-billed names so a renamed contractor still resolves
+    # under the name their older finalized invoices carry (see _CHARGE_NAME_SQL).
+    # Same collision rule: a name that now points at more than one candidate is
+    # dropped. Candidate-table names are added first, so a charge name that
+    # conflicts with a current legal name drops both rather than overriding it.
+    cdf = mirror.query(_CHARGE_NAME_SQL)
+    for rec in cdf.itertuples(index=False):
+        cid = _to_str(rec.CID)
+        if not cid:
+            continue
+        for k in _name_keys(_to_str(rec.NM)):
+            _add(k, cid)
 
     for k in collided:
         key_to_id.pop(k, None)
