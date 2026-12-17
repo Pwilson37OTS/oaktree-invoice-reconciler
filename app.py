@@ -51,6 +51,8 @@ STATUS_COLORS = {
     "QBO_ONLY_NO_ATS_SOURCE": "#bbdefb",
     "ZERO_AMOUNT_NO_ACTION": "#eceff1",
     "EXPENSE_RECLASS_NO_ACTION": "#e1f5fe",
+    "JOURNAL_ENTRY_NO_ACTION": "#ede7f6",
+    "PLACEMENT_NO_ACTION": "#f3e5f5",
 }
 
 STATUS_LABEL = {
@@ -62,9 +64,13 @@ STATUS_LABEL = {
     "QBO_ONLY_NO_ATS_SOURCE": "QBO only — no Bullhorn source",
     "ZERO_AMOUNT_NO_ACTION": "$0 — no invoice expected",
     "EXPENSE_RECLASS_NO_ACTION": "Expense reclass — reporting only",
+    "JOURNAL_ENTRY_NO_ACTION": "Journal entry — booking only",
+    "PLACEMENT_NO_ACTION": "Direct Hire placement — separate P&L line",
 }
 
-NON_ACTIONABLE = {"CLEAN", "PENNY_ROUND", "ZERO_AMOUNT_NO_ACTION", "EXPENSE_RECLASS_NO_ACTION"}
+NON_ACTIONABLE = {"CLEAN", "PENNY_ROUND", "ZERO_AMOUNT_NO_ACTION",
+                  "EXPENSE_RECLASS_NO_ACTION", "JOURNAL_ENTRY_NO_ACTION",
+                  "PLACEMENT_NO_ACTION"}
 
 RENDER_ROW_CAP = 500
 
@@ -392,6 +398,40 @@ def _book_revenue(payload: dict, month: str | None, entity: str) -> float:
                      exclude_types=BOOK_REVENUE_EXCLUDE_TYPES.get(entity, ()))
 
 
+# Description markers that identify a manual period-end DEFERRED REV journal
+# entry on a revenue account. The current month's deferral BOOKING is negative
+# (revenue pushed to next month); the prior month's REVERSAL is positive (dated
+# early this month) and is real current-month revenue, so only the negative leg
+# is backed out when showing "P&L as booked before the deferral". Case-insensitive.
+DEFERRAL_JE_MARKERS = ("DFD REV", "DEFERRED REV")
+
+
+def _booked_deferral_je(payload: dict, month: str | None,
+                        revenue_prefixes: list[str]) -> float:
+    """Sum (negative) of the period-end deferral JEs actually booked in `month`.
+
+    Matches the manual DEFERRED REV journal entry on a revenue account, dated in
+    `month`, with a negative amount (the deferral booking that moves revenue to
+    the next period). The prior month's reversal is positive and is deliberately
+    left in — it is this month's real revenue. Returns 0.0 if nothing is booked
+    yet (e.g. a month still being closed), so the P&L figures degrade cleanly."""
+    total = 0.0
+    for q in _qbo_all(payload):
+        d = q.get("txn_date")
+        if not d or (month is not None and not d.startswith(month)):
+            continue
+        if (q.get("txn_type") or "").strip() != "Journal Entry":
+            continue
+        acct = (q.get("account") or "").strip()
+        if revenue_prefixes and not any(acct.startswith(p) for p in revenue_prefixes):
+            continue
+        amt = q.get("amount") or 0.0
+        desc = (q.get("description") or "").upper()
+        if amt < 0 and any(m in desc for m in DEFERRAL_JE_MARKERS):
+            total += amt
+    return round(total, 2)
+
+
 def _next_month_label(month: str) -> str:
     """'2026-05' -> '2026-06'."""
     y, m = int(month[:4]), int(month[5:7])
@@ -613,7 +653,12 @@ def render_tiles(df: pd.DataFrame, payload: dict | None = None, entity: str | No
                  pl_month: str | None = None) -> None:
     qbo_total = round(df["qbo_amount"].fillna(0).sum(), 2)
     ats_total = round(df["ats_amount"].fillna(0).sum(), 2)
-    net = round(ats_total - qbo_total, 2)
+    # Net variance reflects ACTIONABLE reconciliation differences only. Non-
+    # actionable rows (clean, penny, $0, expense reclass, and manual journal-
+    # entry bookings like DEFERRED REV) are booking artifacts, not Bullhorn-vs-
+    # QBO discrepancies, so they must not inflate the headline variance.
+    act = df[~df["status"].isin(NON_ACTIONABLE)] if not df.empty else df
+    net = round(act["ats_amount"].fillna(0).sum() - act["qbo_amount"].fillna(0).sum(), 2)
     exceptions = (~df["status"].isin(NON_ACTIONABLE)).sum() if not df.empty else 0
     material = (df["status"] == "MATERIAL_VARIANCE").sum() if not df.empty else 0
 
@@ -626,20 +671,33 @@ def render_tiles(df: pd.DataFrame, payload: dict | None = None, entity: str | No
                 help="Reconciliation view — buckets each QBO line by its service-week date "
                      "(parsed from the Description). Used for matching against Bullhorn.")
     if payload is not None:
-        pl = _book_revenue(payload, pl_month, entity or "")
-        r1c3.metric("QBO P&L (txn date)", f"${pl:,.2f}",
-                    help="P&L view — the billed revenue line (Revenue-Sales invoices net of "
-                        "credit memos for OTS) by Transaction Date. Excludes clearing accounts "
-                        "(Employee Advance), cost accounts (Employee Wages), direct-hire "
-                        "Placement (a separate P&L line), and the DEFERRED REV deferral "
-                        "journal entries (shown in the deferral section).")
+        # Full QBO P&L revenue line as posted (all revenue accounts incl. Direct
+        # Hire Placement and journal entries, by Transaction Date). When a single
+        # month is selected, back out that month's booked DEFERRED REV deferral so
+        # the headline is the P&L "as booked" before the timing adjustment.
+        prefixes = PL_REVENUE_PREFIXES.get(entity or "", [])
+        pl_actual = _pl_total(payload, pl_month, prefixes)
+        booked_def = _booked_deferral_je(payload, pl_month, prefixes) if pl_month else 0.0
+        pl_booked = round(pl_actual - booked_def, 2)
+        after_txt = (f" After the booked deferral: ${pl_actual:,.2f}."
+                     if booked_def else "")
+        r1c3.metric("QBO P&L (as booked)", f"${pl_booked:,.2f}",
+                    help="Full QBO P&L revenue posted by Transaction Date — every revenue "
+                         "account including Direct Hire Placement and the prior-month deferral "
+                         "reversal — before this month's DEFERRED REV deferral JE. Excludes "
+                         "clearing (Employee Advance) and cost (Employee Wages) accounts."
+                         + after_txt)
     else:
-        r1c3.metric("QBO P&L (txn date)", "—")
+        r1c3.metric("QBO P&L (as booked)", "—")
 
     r2c1, r2c2, r2c3 = st.columns(3)
     r2c1.metric("Net variance", f"${net:,.2f}",
                 delta=None if abs(net) < 0.01 else f"{net:+,.2f}",
-                delta_color="inverse" if abs(net) >= 0.01 else "off")
+                delta_color="inverse" if abs(net) >= 0.01 else "off",
+                help="Bullhorn minus QBO across ACTIONABLE rows only. Excludes "
+                     "clean, penny, $0, expense-reclass and manual journal-entry "
+                     "bookings (e.g. DEFERRED REV), which are booking artifacts, "
+                     "not reconciliation discrepancies.")
     r2c2.metric("Exceptions", int(exceptions))
     r2c3.metric("Material variances", int(material), delta_color="inverse")
 
@@ -1076,22 +1134,48 @@ def render_deferral_section(payload: dict, month: str, entity: str) -> None:
         )
         return
 
-    pl_booked = _pl_total(payload, month, revenue_prefixes)
-    c1, c2, c3 = st.columns(3)
-    c1.metric(
-        f"Defer {month} → {next_month}", f"${total:,.2f}",
-        help=f"Total revenue invoices booked (Transaction Date) in {month} whose "
-             f"accounting period is {next_month}. Book a deferral JE for this amount.",
-    )
-    c2.metric(f"{month} P&L as booked", f"${pl_booked:,.2f}",
-              help="Revenue booked by Transaction Date, before the deferral JE.")
-    c3.metric(f"{month} P&L after deferral", f"${round(pl_booked - total, 2):,.2f}",
-              help="What stays in this month once the deferral moves out.")
+    # pl_actual = the QBO P&L revenue line as actually posted (all revenue
+    # accounts by Transaction Date, INCLUDING the booked DEFERRED REV deferral
+    # and the prior-month reversal). booked_def (<= 0) is this month's deferral
+    # booking; adding it back out gives the P&L *before* the deferral.
+    pl_actual = _pl_total(payload, month, revenue_prefixes)
+    booked_def = _booked_deferral_je(payload, month, revenue_prefixes)
+    pl_before = round(pl_actual - booked_def, 2)
+    pl_after = round(pl_actual, 2)
 
-    st.caption(
-        f"{len(items)} revenue invoice line(s) dated in {month}'s cutoff window "
-        f"belong to {next_month}. Move this total with a deferral journal entry."
-    )
+    c1, c2, c3 = st.columns(3)
+    if booked_def:
+        c1.metric(
+            f"Deferral booked {month} → {next_month}", f"${-booked_def:,.2f}",
+            help=f"The DEFERRED REV journal entry actually posted in {month} that "
+                 f"moves revenue into {next_month}. The service-week cutoff below "
+                 f"independently suggests ${total:,.2f}.",
+        )
+    else:
+        c1.metric(
+            f"Defer {month} → {next_month} (suggested)", f"${total:,.2f}",
+            help=f"Total revenue invoices booked (Transaction Date) in {month} whose "
+                 f"accounting period is {next_month}. No DEFERRED REV JE is booked "
+                 f"yet — post one for this amount.",
+        )
+    c2.metric(f"{month} P&L as booked (before deferral)", f"${pl_before:,.2f}",
+              help="Full QBO P&L revenue posted by Transaction Date — Revenue-Sales "
+                   "plus Placement, including the prior-month deferral reversal — with "
+                   "this month's DEFERRED REV deferral added back out.")
+    c3.metric(f"{month} P&L after deferral", f"${pl_after:,.2f}",
+              help="The QBO P&L revenue line as it stands now, after the DEFERRED REV "
+                   "deferral JE. Equals 'before' minus the booked deferral.")
+
+    cap = (f"{len(items)} revenue invoice line(s) dated in {month}'s cutoff window "
+           f"belong to {next_month}.")
+    if booked_def:
+        gap = round(total - (-booked_def), 2)
+        if abs(gap) >= 1:
+            cap += (f" Note: the booked deferral (${-booked_def:,.2f}) and the "
+                    f"service-week cutoff total (${total:,.2f}) differ by ${gap:,.2f}.")
+    else:
+        cap += " Move this total with a deferral journal entry."
+    st.caption(cap)
 
     with st.expander(f"Show the {len(items)} invoice line(s) to defer", expanded=False):
         ddf = pd.DataFrame(items)[

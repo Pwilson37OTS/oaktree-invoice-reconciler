@@ -21,6 +21,19 @@ Statuses:
                                  they are reporting artifacts, not real
                                  discrepancies. Add patterns to
                                  EXPENSE_RECLASS_PATTERNS to extend.
+  JOURNAL_ENTRY_NO_ACTION        QBO-only row whose lines are ALL manual
+                                 journal entries (deferrals like DEFERRED REV,
+                                 sick-pay recons, employee-advance recons). A
+                                 journal entry has no Bullhorn billable-charge
+                                 counterpart by nature, so it is a booking
+                                 artifact, not a missing invoice. Kept out of
+                                 Net variance and the exception count.
+  PLACEMENT_NO_ACTION            QBO-only row whose lines are ALL Direct Hire
+                                 placement fees (Revenue-Placement). Placement
+                                 is a separate P&L income line with no Bullhorn
+                                 billable charge, so a QBO-only placement row is
+                                 expected, not a missing invoice. Kept out of
+                                 Net variance and the exception count.
 """
 from __future__ import annotations
 from match import ReconciledRow
@@ -37,6 +50,14 @@ EXPENSE_RECLASS_PATTERNS = (
     "DPDIEM",       # per diem reclass code
 )
 
+# Account-name substrings identifying a Direct Hire placement fee. Placement is
+# a separate P&L income line (OTS: "Primary Sales:Revenue-Placement", CTS:
+# "Revenue-Placement") that is never billed as a Bullhorn billable charge, so a
+# QBO-only placement row is expected. Case-sensitive (QBO account names are).
+PLACEMENT_ACCOUNT_MARKERS = (
+    "Revenue-Placement",
+)
+
 STATUS_CLEAN = "CLEAN"
 STATUS_PENNY = "PENNY_ROUND"
 STATUS_MINOR = "MINOR_VARIANCE"
@@ -45,6 +66,8 @@ STATUS_ATS_ONLY = "ATS_ONLY_REVENUE_NOT_IN_QBO"
 STATUS_QBO_ONLY = "QBO_ONLY_NO_ATS_SOURCE"
 STATUS_ZERO_NO_ACTION = "ZERO_AMOUNT_NO_ACTION"
 STATUS_EXPENSE_RECLASS = "EXPENSE_RECLASS_NO_ACTION"
+STATUS_JOURNAL_ENTRY = "JOURNAL_ENTRY_NO_ACTION"
+STATUS_PLACEMENT = "PLACEMENT_NO_ACTION"
 
 
 def _matches_expense_reclass(r: ReconciledRow) -> bool:
@@ -54,6 +77,28 @@ def _matches_expense_reclass(r: ReconciledRow) -> bool:
         if any(p in desc for p in EXPENSE_RECLASS_PATTERNS):
             return True
     return False
+
+
+def _is_all_journal_entry(r: ReconciledRow) -> bool:
+    """True if every QBO line on this row is a manual journal entry. A JE (a
+    deferral, a sick-pay recon, an employee-advance recon) has no Bullhorn
+    billable-charge counterpart by nature, so a QBO-only row built solely of
+    JEs is a booking artifact, not a missing invoice."""
+    if not r.qbo_rows:
+        return False
+    return all((q.txn_type or "").strip() == "Journal Entry" for q in r.qbo_rows)
+
+
+def _is_all_placement(r: ReconciledRow) -> bool:
+    """True if every QBO line on this row posts to a Direct Hire placement
+    account (Revenue-Placement). Placement is a separate P&L income line with no
+    Bullhorn billable charge, so a QBO-only placement row is expected."""
+    if not r.qbo_rows:
+        return False
+    return all(
+        any(m in (q.account or "") for m in PLACEMENT_ACCOUNT_MARKERS)
+        for q in r.qbo_rows
+    )
 
 
 def classify(rows: list[ReconciledRow]) -> None:
@@ -76,6 +121,14 @@ def classify(rows: list[ReconciledRow]) -> None:
             # canceled itself out — also no action.
             if abs(r.qbo_amount) < ZERO_TOLERANCE:
                 r.status = STATUS_ZERO_NO_ACTION
+            elif _is_all_journal_entry(r):
+                # Pure journal-entry booking (deferral / recon). No Bullhorn
+                # source is ever expected — not a reconciliation exception.
+                r.status = STATUS_JOURNAL_ENTRY
+            elif _is_all_placement(r):
+                # Direct Hire placement fee — a separate P&L line never carried
+                # as a Bullhorn billable charge. Expected QBO-only, not an error.
+                r.status = STATUS_PLACEMENT
             else:
                 r.status = STATUS_QBO_ONLY
         else:
